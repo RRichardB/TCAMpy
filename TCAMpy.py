@@ -9,6 +9,7 @@ import streamlit as st
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 
+from matplotlib.colors import ListedColormap, BoundaryNorm
 from sklearn.metrics import r2_score, mean_absolute_error
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestRegressor
@@ -22,7 +23,7 @@ from tqdm import tqdm
 
 class TModel:
     """
-    Class for a cellular automata, modeling tumor growth.
+    Class for a cellular automaton, modeling tumor growth.
 
     Parameters:
         cycles (int): duration of the model given in hours
@@ -33,11 +34,15 @@ class TModel:
         Dt (float): time step of the model given in days
         PS (int): STC - STC division chance (in percent)
         mu (int): the migration capacity of cancer cells
-        ad (float): cell-cell adhesion strength (0-1)
+        ad (int): cell-cell adhesion strength (0-10)
         I (int): strength of the immune cells (1-5)
         M (int): tumor mutation chance (in percent)
     """
-    
+
+    # Moving-average window (hours) used to smooth the very noisy hourly
+    # kills/cell/day signal in plots and in the saved checkpoint statistics
+    smooth_window = 24
+
     def __init__(self, cycles, side, pmax, PA, CCT, Dt, PS, mu, ad, I, M):
         # Simulation parameters
         self.cycles = cycles
@@ -73,14 +78,16 @@ class TModel:
         self.cancer = np.zeros((self.side, self.side))
         self.immune = np.zeros((self.side, self.side))
         self.mutate = np.zeros((self.side, self.side))
-        self.mutmap = np.zeros((self.side, self.side))
         
         self.mod_cell(self.side//2, self.side//2, self.pmax+1)
         
     # ---------------------------------------------------------------------
-    def init_array(self):
+    def init_array(self, mut_snapshots: int = 6):
         """
         Initializes/resets the arrays of statistical information.
+        
+        Parameters:
+            mut_snapshots (int): Number of genotype maps saved during a run.
         """
 
         # Tumor data
@@ -91,6 +98,10 @@ class TModel:
         self.fill, self.cont, self.circ = [], [], []
         # Radius/area/frames
         self.arad, self.area, self.images = [], [], []
+        # Genotype history: cells per mutation state each cycle + map snapshots
+        self.mut_hist, self.mut_snaps = [], {}
+        self.snap_cycles = {int(c) for c in
+            np.linspace(0, self.cycles, mut_snapshots + 1)[1:].round()}
         
     # ---------------------------------------------------------------------
     def find_tumor_cells(self, get_border: bool = True):
@@ -135,6 +146,13 @@ class TModel:
         # Save area with holes filled
         filled = binary_fill_holes(self.cancer > 0)
         self.fill.append(np.count_nonzero(filled) * 100)
+        
+        # Save the number of cells in every mutation state (-3 to +3), and a few
+        # snapshots of the mutation states (NaN where there is no tumor cell)
+        alive = self.cancer > 0
+        self.mut_hist.append(np.bincount(self.mutate[alive].astype(int) + 3, minlength=7))
+        if len(self.stc_number) in self.snap_cycles:
+            self.mut_snaps[len(self.stc_number)] = np.where(alive, self.mutate, np.nan).astype(np.float32)
 
     # ---------------------------------------------------------------------
     def get_neighbours(self, x, y, neighbour_type):
@@ -217,19 +235,65 @@ class TModel:
             
             # Chance of a new mutation
             if self.M >= random.randint(1, 100):
-                mut = random.choice([-1,1])
-                self.mutate[nx, ny] = np.clip(self.mutate[nx, ny]+mut, -3, 3)
+                old_state = self.mutate[nx, ny]
+                new_state = np.clip(old_state + self.mutation("draw"), -3, 3)
+                mut = new_state - old_state    # Effective change (0 if neutral or at the limit)
+                self.mutate[nx, ny] = new_state
                 
-                # Mutation influences pp value
-                if step_type != 1:
-                    self.cancer[nx, ny] = np.clip(self.cancer[nx, ny]+mut, 1, self.pmax)
-                    
-            self.mutmap[nx, ny] = self.mutate[nx, ny]
+                # Mutation influences pp value (by 1, the size of the jump is in the state)
+                if step_type != 1 and mut != 0:
+                    self.cancer[nx, ny] = np.clip(self.cancer[nx, ny]+np.sign(mut), 1, self.pmax)
         else:
             self.mutate[nx, ny] = self.mutate[x, y]
-            self.mutmap[nx, ny] = self.mutate[x, y]
             self.mutate[x,   y] = 0
         
+    # ---------------------------------------------------------------------
+    def mutation(
+            self, mode, state=0, chances=None,
+            p_neutral=0.60, p_harmful=0.30, p_beneficial=0.10,
+            harm_sizes=(0.75, 0.18, 0.07), ben_sizes=(0.80, 0.15, 0.05),
+            g_prolif=0.20, g_apop=0.15, g_immune=0.20
+        ):
+        """
+        All mutation rules in one place.
+
+        Parameters:
+            mode (str): "draw", "chances" or "immune"
+            state (float): mutation state of the cell
+            chances (np.array): base action chances
+            p_neutral (float): chance of a neutral mutation
+            p_harmful (float): chance of a harmful mutation
+            p_beneficial (float): chance of a beneficial mutation
+            harm_sizes (tuple): relative chance of a -1, -2, -3 change if harmful
+            ben_sizes (tuple): relative chance of a +1, +2, +3 change if beneficial
+            g_prolif (float): effect of one state step on proliferation
+            g_apop (float): effect of one state step on apoptosis
+            g_immune (float): effect of one state step on the immune kill chance
+        """
+
+        match mode:
+            case "draw":
+                steps   = [-3, -2, -1, 0, 1, 2, 3]
+                weights = (
+                    [p_harmful * s / sum(harm_sizes) for s in reversed(harm_sizes)]
+                    + [p_neutral]
+                    + [p_beneficial * s / sum(ben_sizes) for s in ben_sizes]
+                )
+                return random.choices(steps, weights=weights)[0]
+
+            case "chances":
+                chances[0] *= np.exp(-g_apop * state)
+                chances[1] *= np.exp(g_prolif * state)
+                if chances.sum() <= 100:
+                    chances[3] = 100 - chances.sum()
+                return chances
+
+            case "immune":
+                return np.exp(-g_immune * state)
+
+            case _:
+                raise ValueError(f"Unknown mutation mode: {mode}")
+
     # ---------------------------------------------------------------------
     def tumor_action(self):
         """
@@ -248,7 +312,7 @@ class TModel:
                 probs[0] = 0
             if not self.get_neighbours(x, y, 1):
                 probs[1:3] = 0
-            probs = self.mutate_probs(probs, x, y)
+            probs = self.mutation("chances", self.mutate[x, y], probs)
             probs /= probs.sum()
         
             # Choose action
@@ -269,43 +333,24 @@ class TModel:
                 self.cell_step(x, y, 4)
 
     # ---------------------------------------------------------------------
-    def mutate_probs(self, chances, x, y):
-        """
-        The function that changes the cell action chances
-        based on the current mutation status of the cell.
-        
-        Parameters:
-            chances (list of float): the base action chances
-            x, y (int): representing coordinates of the cell
-        """
-        
-        mut_state = self.mutate[x, y]/2
-        
-        if mut_state > 0:
-            mut_state += 1
-            chances[0] = chances[0]/mut_state        # Decreased chance for apoptosis 
-            chances[1] = chances[1]*mut_state        # Increased proliferation chance
-        elif mut_state < 0:
-            mut_state -= 1
-            chances[0] = chances[0]*abs(mut_state)   # Increased chance for apoptosis 
-            chances[1] = chances[1]/abs(mut_state)   # Decreased proliferation chance
-            
-        if chances.sum() <= 100:
-            chances[3] = 100 - chances.sum()
-        return chances
-
-    # ---------------------------------------------------------------------
-    def immune_response(self, offset = 10, alpha = 0.002, it_targ = 0.1, infil = 0.3):
+    def immune_response(self, time, offset = 10, alpha = 0.002, it_targ = 0.1, infil = 0.3):
         """
         The function that simulates immune cells.
         Spawns, moves and activates immune cells.
         
         Parameters:
+            time (int): current cycle number for immune exhaustion effect
             offset (int): distance of spawnpoints ("frame") from the tumor
             alpha (float): controls strength (slope) of immune exhaustion
             it_targ (float): desired mean immune/tumor ratio during simulation
             infil (float): "searching/infiltrating" threshold for wbcs (0-1)
         """
+
+        if self.I == 0:
+            self.wbc_number.append(0)
+            self.it_ratio.append(0)
+            self.kill_day.append(0)
+            return        
 
         # Current tumor cell locations
         self.find_tumor_cells(get_border = False)
@@ -314,6 +359,9 @@ class TModel:
         if tumor_size == 0:
             self.immune = np.maximum(0, self.immune - 1)
             self.wbc_number.append(np.count_nonzero(self.immune))
+            # Keep the time series aligned with the cycles (undefined = NaN)
+            self.it_ratio.append(np.nan)
+            self.kill_day.append(np.nan)
             return
 
         # Immune spawnpoints = "frame" around tumor
@@ -331,7 +379,7 @@ class TModel:
         self.spawnpoints = np.concatenate([t, b, l, r])
         
         # Immune exhaustion = time-dependent decline
-        IE = max(1.0 / (1.0 + alpha * self.cycles), 0.2)
+        IE = max(1.0 / (1.0 + alpha * time), 0.2)
         # IE Gets lower with time: 1 -> 0.2 (minimum)
 
         # Saturating spawn (sigmoid-like), delayed onset
@@ -379,7 +427,7 @@ class TModel:
             if tumor_nb:
                 tx, ty = random.choice(tumor_nb)
                 # More + mutation means lower kill prob.
-                kill = (0.105*self.I) * np.exp(-0.25*self.mutate[tx,ty]) * IE
+                kill = (0.105*self.I) * self.mutation("immune", self.mutate[tx,ty]) * IE
                 kill = min(kill, 0.4)
                 if np.random.rand() < kill:
                     self.cancer[tx, ty] = 0
@@ -415,8 +463,11 @@ class TModel:
         
         # Infiltrating immune cells
         wbc_infil = sum(1 for (x,y) in self.immune_cells if self.chemo[x,y] >= infil)
+        # NaN (not 0) when there are no immune cells, so averages ignore it
         if immune_size > 0:
             self.kill_day.append(kills_per_hour / max(1, wbc_infil) * 24)
+        else:
+            self.kill_day.append(np.nan)
 
     # ---------------------------------------------------------------------
     def animate(self, mode):
@@ -491,6 +542,24 @@ class TModel:
         return prolif_potents
 
     # ---------------------------------------------------------------------
+    def _smooth(self, values, window=None):
+        """
+        Trailing moving average that ignores NaN values.
+        Used for the noisy hourly kills/cell/day signal.
+
+        Parameters:
+            values (array-like): the time series to smooth
+            window (int): window length in hours (default: self.smooth_window)
+
+        Returns:
+            np.array: the smoothed series (same length, NaN until the first value)
+        """
+
+        window = window or self.smooth_window
+        series = pd.Series(np.asarray(values, dtype=float))
+        return series.rolling(window, min_periods=1).mean().to_numpy()
+
+    # ---------------------------------------------------------------------
     def get_statistics(self):
         """
         Returns various statistical properties of the model.
@@ -518,18 +587,30 @@ class TModel:
                 "Confluence": nonzero_field.size/self.cancer.size*100,
             }
             
+            # Immune time series (one value per cycle, NaN where undefined)
+            it_series = np.asarray(self.it_ratio, dtype=float)
+            kd_series = self._smooth(self.kill_day)
+
             if self.I > 0:
+                kd_raw = np.asarray(self.kill_day, dtype=float)
                 stats.update({
-                    "Mean I/T": sum(self.it_ratio)/len(self.it_ratio),
-                    "Mean k/d": sum(self.kill_day)/len(self.kill_day)
+                    "Mean I/T": np.nanmean(it_series) if np.isfinite(it_series).any() else np.nan,
+                    "Mean k/d": np.nanmean(kd_raw) if np.isfinite(kd_raw).any() else np.nan
                 })
                 
-            # Calculate growth slope (um2/hour growth)
+            if self.M > 0:
+                positive = np.count_nonzero(self.mutate > 0)
+                negative = np.count_nonzero(self.mutate < 0)
+                ratio = positive / negative if negative > 0 else np.nan
+                stats.update({
+                    "+/- mutations": ratio,
+                })
+                
+            # Calculate growth slope (um2/hour growth) of linear region
+            skip = min(100, self.cycles // 4)
             t = np.arange(self.cycles)
-            aslope, b = np.polyfit(t, self.area, 1)
-            rslope, b = np.polyfit(t, self.arad, 1)
+            rslope, b = np.polyfit(t[skip:], self.arad[skip:], 1)
             stats.update({
-                "Area slope (um2/h)": aslope,
                 "Radius slope (nm/h)": rslope,
                 })
         
@@ -545,7 +626,9 @@ class TModel:
                 stats[f"{hour}h_WBC"] = self.wbc_number[idx]
                 stats[f"{hour}h_area"] = self.area[idx]
                 stats[f"{hour}h_arad"] = self.arad[idx]
-                
+                stats[f"{hour}h_IT"]   = it_series[idx]
+                stats[f"{hour}h_KD"]   = kd_series[idx]
+
             # Circularity
             self.circularities = []
             indices = np.linspace(len(self.cont)/3, len(self.cont) - 1, 6, dtype=int)
@@ -624,7 +707,6 @@ class TModel:
             self.immune = np.zeros((self.side, self.side))
         if len(self.mutate) == 0:
             self.mutate = np.zeros((self.side, self.side))
-            self.mutmap = np.zeros((self.side, self.side))
         self.init_array()
         
         if animate: self.animate(1)
@@ -632,7 +714,7 @@ class TModel:
         # Growth loop
         for c in tqdm(range(self.cycles), desc="Running simulation..."):
             self.tumor_action()
-            self.immune_response()
+            self.immune_response(time=c)
             self.find_tumor_cells()
             self.count_tumor_cells()
             if animate: self.animate(2)
@@ -641,7 +723,9 @@ class TModel:
         self.store_model()
         
         # Output settings
-        if plot: self.plot_run(len(self.runs))
+        if plot:
+            self.plot_run(len(self.runs))
+            if self.M > 0: self.plot_genotypes(len(self.runs))
         if animate:
             self.ani = self.animate(3)
             # self.ani.save("with_immune.gif", writer="pillow")
@@ -672,7 +756,6 @@ class TModel:
             self.cancer = init_field.copy()
             self.immune = []
             self.mutate = []
-            self.mutmap = []
             self.run_model(plot = False, animate = False, stats = False)
             stats.append(self.get_statistics())
         all_stats = pd.DataFrame(stats)
@@ -696,7 +779,6 @@ class TModel:
         
         result["immune"] = self.immune
         result["mutate"] = self.mutate
-        result["mutmap"] = self.mutmap
         result["cancer"] = self.cancer
         result["area"]   = self.area
         result["arad"]   = self.arad
@@ -705,7 +787,11 @@ class TModel:
         result["wbc"]    = self.wbc_number
         result["con"]    = self.cont
         result["pp"]     = self.get_prolif_potentials().values()
-        
+        result["mut_hist"]  = np.array(self.mut_hist)
+        result["mut_snaps"] = self.mut_snaps
+        result["it_ratio"]  = np.array(self.it_ratio, dtype=float)
+        result["kill_day"]  = np.array(self.kill_day, dtype=float)
+
         # Stores data for plotting
         self.runs.append(result)     
         
@@ -716,13 +802,14 @@ class TModel:
     def separate_columns(self, data):
         """
         Separates the statistics DataFrame columns into logical groups:
-        base stats, STC, RTC, WBC counts, area/radius data and pp values.
+        base stats, STC, RTC, WBC counts, area/radius data, pp values
+        and the immune/tumor ratio and kills/cell/day time points.
 
         Parameters:
             data (pd.DataFrame): Your data in a pandas dataframe format
 
         Returns:
-            tuple of list[str]: A tuple containing 7 lists of column names:
+            tuple of list[str]: A tuple containing 9 lists of column names:
                 - base: Columns with general statistical properties
                 - stc:  Columns with STC counts at each time point
                 - rtc:  Columns with RTC counts at each time point
@@ -730,12 +817,15 @@ class TModel:
                 - area: Columns with area data at each time point
                 - arad: Columns with radius data at each time point
                 - pp:   Columns for proliferation potential values
+                - it:   Columns with immune/tumor ratio at each time point
+                - kd:   Columns with kills/cell/day (smoothed) at each time point
         """
-        
+
         base = [col for col in data.columns if not str(col).isdigit()
                 and "_STC" not in str(col) and "_RTC" not in str(col)
                 and "_WBC" not in str(col) and "_area" not in str(col)
-                and "_arad" not in str(col)]
+                and "_arad" not in str(col) and "_IT" not in str(col)
+                and "_KD" not in str(col)]
         stc  = sorted([col for col in data.columns if "_STC" in str(col)],
                       key=lambda x: int(str(x).split("h")[0]))
         rtc  = sorted([col for col in data.columns if "_RTC" in str(col)],
@@ -747,8 +837,12 @@ class TModel:
         arad = sorted([col for col in data.columns if "_arad" in str(col)],
                       key=lambda x: int(str(x).split("h")[0]))
         pp   = sorted([col for col in data.columns if isinstance(col, int)])
-        
-        return base, stc, rtc, wbc, pp, area, arad
+        it   = sorted([col for col in data.columns if "_IT" in str(col)],
+                      key=lambda x: int(str(x).split("h")[0]))
+        kd   = sorted([col for col in data.columns if "_KD" in str(col)],
+                      key=lambda x: int(str(x).split("h")[0]))
+
+        return base, stc, rtc, wbc, pp, area, arad, it, kd
 
     # ---------------------------------------------------------------------
     def plot_run(self, run: int, boundaries: int = 5):
@@ -786,10 +880,13 @@ class TModel:
         axs[0, 2].plot(self.runs[run-1]["arad"], 'C6', label='radius (nm)')
         axs[0, 2].legend()
         
-        # Plot mutation map
-        mutmap = axs[1, 0].imshow(self.runs[run-1]["mutmap"],
-                 cmap="RdBu_r", vmin=-3, vmax=3, interpolation="bicubic")
-        fig.colorbar(mutmap, ax=axs[1, 0])
+        # Plot genotype map (harmful = blue, neutral = gray, beneficial = red)
+        geno_colors = ["#2166ac", "#4a90c2", "#8fc1e3", "#d0d0d0",
+                       "#f7b977", "#e0653f", "#a50f15"]
+        geno_labels = ["-3", "-2", "-1", "0", "+1", "+2", "+3"]
+        geno_grid   = np.where(self.runs[run-1]["cancer"] > 0,
+                               self.runs[run-1]["mutate"], np.nan)
+        self._draw_genotype_map(fig, axs[1, 0], geno_grid, geno_colors, geno_labels)
         
         # Plot ploriferation potentials
         axs[1, 1].bar(range(1, self.pmax + 2), self.runs[run-1]["pp"], edgecolor='black')
@@ -807,7 +904,7 @@ class TModel:
 
         # Titles/labels of the plots
         titles = [str(self.cycles)+ "h cell growth", "Cell count", "Growth stats", 
-                  "Mutation history", "Final PP values", "Tumor Contour Map"]
+                  "Genotype map", "Final PP values", "Tumor Contour Map"]
         labs_x = [str(self.side*10) + " um", "Time (h)", "Time (h)",
                   str(self.side*10) + " um", "Proliferation potentials",
                   str(self.side*10) + " um"]
@@ -822,6 +919,167 @@ class TModel:
             ax.set_ylabel(labs_y[i])
 
     # ---------------------------------------------------------------------
+    def _draw_genotype_map(self, fig, ax, grid, colors, labels, colorbar=True):
+        """
+        Draws the genotypes (mutation states) of the living cells on an axis.
+        Empty positions are white, every state has its own color and the
+        colorbar shows the number of cells in each state.
+
+        Parameters:
+            fig (Figure): figure of the axis (needed for the colorbar)
+            ax (Axes): axis to draw on
+            grid (np.array): mutation states of living cells, NaN if empty
+            colors (list of str): colors of the states -3 to +3
+            labels (list of str): names of the states -3 to +3
+            colorbar (bool): set to false to skip the colorbar
+        """
+
+        cmap = ListedColormap(colors)
+        cmap.set_bad("white")
+        norm = BoundaryNorm(np.arange(-3.5, 4.5, 1), cmap.N)
+        img = ax.imshow(np.ma.masked_invalid(grid), cmap=cmap, norm=norm,
+                        interpolation="nearest")
+        
+        if colorbar:
+            counts = [np.count_nonzero(grid == g) for g in range(-3, 4)]
+            cbar = fig.colorbar(img, ax=ax, ticks=list(range(-3, 4)))
+            cbar.ax.set_yticklabels(
+                [f"{l} ({n})" for l, n in zip(labels, counts)])
+            cbar.set_label("Genotype (cells)")
+
+    # ---------------------------------------------------------------------
+    def _draw_immune_panel(
+            self, ax, x, it, kd, it_sd=None, kd_sd=None, kd_raw=None
+        ):
+        """
+        Draws the immune/tumor ratio (left axis) and the kills/cell/day
+        (right axis) over time on one panel. Optional bands show the standard
+        deviation (multiple runs) and a faint line shows the unsmoothed signal.
+
+        Parameters:
+            ax (Axes): axis to draw on
+            x (array-like): time values
+            it (array-like): immune/tumor ratio (mean or single run)
+            kd (array-like): kills/cell/day (mean or single run, smoothed)
+            it_sd (array-like, optional): standard deviation of the ratio
+            kd_sd (array-like, optional): standard deviation of kills/cell/day
+            kd_raw (array-like, optional): unsmoothed kills/cell/day of one run
+
+        Returns:
+            Axes: the secondary (right) axis
+        """
+
+        c_it, c_kd = "C3", "C0"
+        x, it, kd = np.asarray(x), np.asarray(it, float), np.asarray(kd, float)
+
+        # Immune/tumor ratio (left axis)
+        line_it, = ax.plot(x, it, color=c_it, linewidth=2,
+                           label="Immune/tumor ratio")
+        if it_sd is not None:
+            it_sd = np.asarray(it_sd, float)
+            ax.fill_between(x, it - it_sd, it + it_sd, color=c_it, alpha=0.3)
+        ax.set_ylabel("Immune/tumor ratio", color=c_it)
+        ax.tick_params(axis="y", labelcolor=c_it)
+        ax.set_ylim(bottom=0)
+        ax.set_xlabel("Time (h)")
+
+        # Kills per immune cell per day (right axis)
+        ax_kd = ax.twinx()
+        if kd_raw is not None:
+            ax_kd.plot(x, np.asarray(kd_raw, float), color=c_kd,
+                       linewidth=0.8, alpha=0.2)
+        line_kd, = ax_kd.plot(x, kd, color=c_kd, linewidth=2,
+                              label="Kills/cell/day")
+        if kd_sd is not None:
+            kd_sd = np.asarray(kd_sd, float)
+            ax_kd.fill_between(x, kd - kd_sd, kd + kd_sd, color=c_kd, alpha=0.3)
+        ax_kd.set_ylabel("Kills/cell/day", color=c_kd)
+        ax_kd.tick_params(axis="y", labelcolor=c_kd)
+        ax_kd.set_ylim(bottom=0)
+
+        ax.legend(handles=[line_it, line_kd], loc="upper right")
+        return ax_kd
+
+    # ---------------------------------------------------------------------
+    def plot_genotypes(self, run: int):
+        """
+        Creates the genotype overview of a run: map snapshots over time,
+        number of cells of every genotype (log scale, shows rare genotypes
+        and their time of appearance), the composition of the tumor and
+        the immune/tumor ratio with the kills/cell/day over time.
+        (The kills/cell/day is smoothed with a moving average of
+        'smooth_window' hours, the raw hourly signal is shown faintly.)
+
+        Parameters:
+            run (int): which model execution to plot
+
+        Returns:
+            matplotlib.figure.Figure: the generated plots of the specific run
+        """
+
+        # Genotype colors: harmful = blue, neutral = gray, beneficial = red
+        colors = ["#2166ac", "#4a90c2", "#8fc1e3", "#d0d0d0",
+                  "#f7b977", "#e0653f", "#a50f15"]
+        labels = ["-3", "-2", "-1", "0", "+1", "+2", "+3"]
+
+        data  = self.runs[run-1]
+        hist  = np.asarray(data["mut_hist"])
+        snaps = data["mut_snaps"]
+        hours = np.arange(1, len(hist) + 1)
+        
+        # Layout: snapshots on top, history plots below
+        ncols = max(len(snaps), 3)
+        fig   = plt.figure(figsize=(3.6 * ncols, 9))
+        gs    = fig.add_gridspec(2, ncols, height_ratios=[1, 0.9])
+        
+        # Map snapshots
+        for i, cycle in enumerate(sorted(snaps)):
+            ax = fig.add_subplot(gs[0, i])
+            grid = snaps[cycle]
+            self._draw_genotype_map(fig, ax, grid, colors, labels, colorbar=False)
+            ax.set_title(f"{cycle} h  ({int(np.count_nonzero(~np.isnan(grid)))} cells)")
+            ax.set_xticks([]); ax.set_yticks([])
+        
+        # Bottom row: three panels of (about) equal width
+        cut = np.linspace(0, ncols, 4).round().astype(int)
+
+        # Number of cells per genotype (symlog scale: 0 stays visible)
+        ax1  = fig.add_subplot(gs[1, cut[0]:cut[1]])
+        for i, label in enumerate(labels):
+            if hist[:, i].max() > 0:
+                ax1.plot(hours, hist[:, i], color=colors[i],
+                         linewidth=2, label=label)
+        ax1.set_yscale("symlog", linthresh=1)
+        ax1.set_ylim(bottom=0)
+        ax1.set_title("Cells per genotype")
+        ax1.set_xlabel("Time (h)")
+        ax1.set_ylabel("Cells (symlog scale)")
+        ax1.legend(title="Genotype", ncol=2)
+        
+        # Composition of the tumor
+        ax2   = fig.add_subplot(gs[1, cut[1]:cut[2]])
+        total = np.maximum(hist.sum(axis=1), 1)
+        ax2.stackplot(hours, (hist / total[:, None]).T, colors=colors)
+        ax2.set_xlim(hours[0], hours[-1])
+        ax2.set_ylim(0, 1)
+        ax2.set_title("Tumor composition")
+        ax2.set_xlabel("Time (h)")
+        ax2.set_ylabel("Fraction of tumor cells")
+
+        # Immune/tumor ratio and kills/cell/day
+        ax3 = fig.add_subplot(gs[1, cut[2]:])
+        self._draw_immune_panel(
+            ax3, hours, data["it_ratio"], self._smooth(data["kill_day"]),
+            kd_raw=data["kill_day"]
+        )
+        ax3.set_xlim(hours[0], hours[-1])
+        ax3.set_title("Immune response")
+
+        fig.suptitle("Simulation " + str(run) + " Genotypes", fontsize = 16)
+        fig.tight_layout()
+        return fig
+
+    # ---------------------------------------------------------------------
     def plot_averages(self, data):
         """
         The function that plots the averages of multiple model results.
@@ -834,8 +1092,9 @@ class TModel:
             matplotlib.figure.Figure: The plots of the averages with SD values
         """
         
-        base_cols, stc_cols, rtc_cols, wbc_cols, pp_cols, area_cols, arad_cols = self.separate_columns(data)
-        
+        (base_cols, stc_cols, rtc_cols, wbc_cols, pp_cols,
+         area_cols, arad_cols, it_cols, kd_cols) = self.separate_columns(data)
+
         # Cell and PP data
         avg_stc = data[stc_cols].mean()
         std_stc = data[stc_cols].std()
@@ -851,8 +1110,15 @@ class TModel:
         std_area = data[area_cols].std()
         avg_arad = data[arad_cols].mean()
         std_arad = data[arad_cols].std()
-        
-        fig, [ax1, ax2, ax3] = plt.subplots(1, 3, figsize=(18, 5))
+
+        # Immune/tumor ratio and kills/cell/day (smoothed) data
+        avg_it = data[it_cols].mean()
+        std_it = data[it_cols].std()
+        avg_kd = data[kd_cols].mean()
+        std_kd = data[kd_cols].std()
+
+        fig, axs = plt.subplots(2, 2, figsize=(15, 10))
+        ax1, ax2, ax3, ax4 = axs.flat
         timepoints = np.linspace(0, self.cycles - 1, int(self.cycles/10) + 1)
         
         # Plot cell numbers
@@ -889,7 +1155,14 @@ class TModel:
         ax3.set_title("Average Proliferation Potential Distribution")
         ax3.set_xlabel("Proliferation Potential")
         ax3.set_ylabel("Average Count")
-        
+
+        # Plot immune/tumor ratio and kills/cell/day
+        self._draw_immune_panel(
+            ax4, timepoints, avg_it.values, avg_kd.values,
+            it_sd=std_it.values, kd_sd=std_kd.values
+        )
+        ax4.set_title("Average Immune Response")
+
         fig.suptitle("Averages of " + str(len(self.stats)) + " Models", fontsize = 16)
         plt.tight_layout()
 
@@ -915,7 +1188,7 @@ class TDashboard:
         st.markdown("<h1 style='text-align: center;'>TCAMpy</h1>", unsafe_allow_html=True)
         self.screen_width = st_javascript("window.innerWidth", key="screen_width")
 
-        tab1, tab2 = st.tabs(["SIMULATION", "MACHINE LEARNING"])
+        tab1, tab2, tab3 = st.tabs(["SIMULATION", "MUTATIONS", "MACHINE LEARNING"])
         with tab1:
             self.columns = [4, 1, 12]
             self.col1, _, self.col3 = st.columns(self.columns)
@@ -930,6 +1203,9 @@ class TDashboard:
                 self._reset_save_stats()
         
         with tab2:
+            self._visualize_genotypes("Last Simulation", len(self.model.runs))
+        
+        with tab3:
             col1, col2 = st.columns(2)
 
             with col1:
@@ -976,7 +1252,7 @@ class TDashboard:
 
         self.model.cycles = st.slider("Model Duration (hours)", 50, 5000, value=self.model.cycles)
         self.model.side   = st.slider("Field Side Length (10um)", 10, 200, value=self.model.side)
-        self.model.pmax   = st.slider("Max Proliferation Potential", 1, 20, value=self.model.pmax)
+        self.model.pmax   = st.slider("Max Proliferation Potential", 1, 25, value=self.model.pmax)
         self.model.PA     = st.slider("Apoptosis Chance (RTC) (%)", 0, 100, value=self.model.PA)
         self.model.CCT    = st.slider("Cell Cycle Time (hours)", 1, 48, value=self.model.CCT)
         self.model.Dt     = st.slider("Time Step (days)", 0.01, 1.0, value=self.model.Dt, step=0.01)
@@ -1013,7 +1289,6 @@ class TDashboard:
             st.session_state.cancer = self.model.cancer.copy()
             st.session_state.immune = self.model.immune.copy()
             st.session_state.mutate = self.model.mutate.copy()
-            st.session_state.mutmap = self.model.mutmap.copy()
             st.session_state.initialized = True
             st.session_state.init_config_hash = config_hash
 
@@ -1060,7 +1335,6 @@ class TDashboard:
                     self.model.cancer  = st.session_state.cancer.copy()
                     self.model.immune = st.session_state.immune.copy()
                     self.model.mutate = st.session_state.mutate.copy()
-                    self.model.mutmap = st.session_state.mutmap.copy()
                     self.model.run_model(plot = False, animate=False, stats=False)
     
                 st.session_state.model_runs = self.model.runs
@@ -1084,12 +1358,17 @@ class TDashboard:
         # --- Get latest run ---
         latest = self.model.runs[run - 1]
         immune = latest["immune"]
-        mutmap = latest["mutmap"]
+        mutate = latest["mutate"]
         cancer = latest["cancer"]
         stc    = latest["stc"]
         rtc    = latest["rtc"]
         wbc    = latest["wbc"]
         pp     = latest["pp"]
+    
+        # --- Genotype colors: harmful = blue, neutral = gray, beneficial = red ---
+        geno_colors = ["#2166ac", "#4a90c2", "#8fc1e3", "#d0d0d0",
+                       "#f7b977", "#e0653f", "#a50f15"]
+        geno_labels = ["-3", "-2", "-1", "0", "+1", "+2", "+3"]
     
         # --- Create charts ---
         plots_height = self.get_plot_height(3, 0.4)
@@ -1098,9 +1377,9 @@ class TDashboard:
             plots_height, "Tumor growth", "viridis",
             "PP", 0, self.model.pmax+1, cancer, immune
         )
-        mutation_map = self._create_heatmap(
-            plots_height, "Mutation history", "redblue",
-            "M", -3, 3, mutmap
+        mutation_map = self._create_genotype_map(
+            plots_height, np.where(cancer > 0, mutate, np.nan),
+            geno_colors, geno_labels, "Genotype map"
         )
         
         bar_chart  = self._create_bar_chart(plots_height, list(pp))
@@ -1114,6 +1393,75 @@ class TDashboard:
         with col2:
             st.altair_chart(bar_chart, use_container_width=True)
             st.altair_chart(line_chart, use_container_width=True)
+
+    # ---------------------------------------------------------------------
+    def _visualize_genotypes(self, title, run):
+        """
+        The function for the mutation visualization tab: the final genotype
+        map, the genotype maps at different timepoints, the number of cells
+        of every genotype over time and the composition of the tumor.
+    
+        Parameters:
+            title (string): title of the visualization
+            run (int): which model execution to plot
+        """
+    
+        if "model_runs" not in st.session_state:
+            st.warning("Simulation results will appear here...")
+            return
+        self.print_title(title)
+        
+        # --- Genotype colors: harmful = blue, neutral = gray, beneficial = red ---
+        geno_colors = ["#2166ac", "#4a90c2", "#8fc1e3", "#d0d0d0",
+                       "#f7b977", "#e0653f", "#a50f15"]
+        geno_labels = ["-3", "-2", "-1", "0", "+1", "+2", "+3"]
+    
+        # --- Get the run ---
+        data  = self.model.runs[run - 1]
+        hist  = data.get("mut_hist")
+        snaps = data.get("mut_snaps")
+        
+        # Without any mutated cell there is nothing to show
+        if hist is None or snaps is None or np.delete(hist, 3, axis=1).sum() == 0:
+            st.info("No mutated cells appeared in this simulation. "
+                    "Try a higher mutation chance or a longer duration.")
+            return
+    
+        # --- Plot heights ---
+        screen_width = st.session_state.get("screen_width") or 1200
+        top_height   = int(screen_width * 0.28)
+        snap_height  = int(screen_width * 0.26)
+        
+        # --- Final map and genotype history ---
+        final = np.where(data["cancer"] > 0, data["mutate"], np.nan)
+        
+        col1, col2 = st.columns([4, 5])
+        with col1:
+            st.altair_chart(self._create_genotype_map(
+                top_height, final, geno_colors, geno_labels, "Final genotype map"),
+                use_container_width=True)
+        with col2:
+            st.altair_chart(self._create_genotype_chart(
+                int(top_height * 0.55), hist, geno_colors, geno_labels),
+                use_container_width=True)
+            st.altair_chart(self._create_composition_chart(
+                int(top_height * 0.55), hist, geno_colors, geno_labels),
+                use_container_width=True)
+        
+        # --- Genotype maps at different timepoints ---
+        self.print_title("Genotype maps over time")
+        cycles   = sorted(snaps)
+        per_row  = 3
+        for start in range(0, len(cycles), per_row):
+            cols = st.columns(per_row)
+            for col, cycle in zip(cols, cycles[start:start + per_row]):
+                grid  = snaps[cycle]
+                cells = int(np.count_nonzero(~np.isnan(grid)))
+                with col:
+                    st.altair_chart(self._create_genotype_map(
+                        snap_height, grid, geno_colors, geno_labels,
+                        f"{cycle} h  ({cells} cells)"),
+                        use_container_width=True)
 
     # ---------------------------------------------------------------------
     def _create_heatmap(
@@ -1174,6 +1522,120 @@ class TDashboard:
             )
     
         return heat_chart
+    
+    # ---------------------------------------------------------------------
+    def _create_genotype_map(self, h, grid, colors, labels, title):
+        """
+        Creates an Altair map of the genotypes (mutation states) of the cells.
+        Empty positions are white, every state has its own color and the
+        legend shows the number of cells per state.
+    
+        Parameters:
+            h (int): the height of the plot
+            grid (2D array-like): mutation states of the cells, NaN if there is no cell
+            colors (list of str): colors of the states -3 to +3
+            labels (list of str): names of the states -3 to +3
+            title (string): title of the plot
+    
+        Returns:
+            Altair.Chart: map of the genotypes
+        """
+        
+        grid   = np.asarray(grid)
+        counts = [np.count_nonzero(grid == g) for g in range(-3, 4)]
+        names  = [f"{l} ({n})" for l, n in zip(labels, counts)]
+        
+        genotype = np.full(grid.shape, "empty", dtype=object)
+        for g, name in zip(range(-3, 4), names):
+            genotype[grid == g] = name
+        
+        yy, xx = np.indices(grid.shape)
+        df = pd.DataFrame({"x": xx.ravel(), "y": yy.ravel(),
+                           "Genotype": genotype.ravel()})
+        
+        return alt.Chart(df).mark_rect().encode(
+            x=alt.X("x:O", title="X"),
+            y=alt.Y("y:O", sort="descending", title="Y"),
+            color=alt.Color("Genotype:N", title="Genotype (cells)",
+                  scale=alt.Scale(domain=["empty"] + names,
+                                  range=["#ffffff"] + colors))
+        ).properties(
+            title=title,
+            width='container',
+            height=h
+        )
+    
+    # ---------------------------------------------------------------------
+    def _create_genotype_chart(self, h, hist, colors, labels):
+        """
+        Creates an Altair line chart of the number of cells of every genotype.
+        The scale is symlog, so rare genotypes and their first appearance are visible.
+    
+        Parameters:
+            h (int): the height of the plot
+            hist (2D array-like): cells per mutation state for every cycle
+            colors (list of str): colors of the states -3 to +3
+            labels (list of str): names of the states -3 to +3
+    
+        Returns:
+            Altair.Chart: represents the genotype numbers over time
+        """
+        
+        hist  = np.asarray(hist)
+        shown = [i for i in range(7) if hist[:, i].max() > 0]
+        step  = max(1, len(hist) // 500)
+        hours = np.arange(1, len(hist) + 1)[::step]
+        
+        df = pd.concat([
+            pd.DataFrame({"Hour": hours, "Genotype": labels[i],
+                          "Cells": hist[::step, i]})
+            for i in shown
+        ])
+        
+        return alt.Chart(df).mark_line().encode(
+            x=alt.X("Hour:Q", title="Time (hours)"),
+            y=alt.Y("Cells:Q", title="Cells (symlog scale)",
+                    scale=alt.Scale(type="symlog")),
+            color=alt.Color("Genotype:N",
+                  scale=alt.Scale(domain=[labels[i] for i in shown],
+                                  range=[colors[i] for i in shown]))
+        ).properties(title="Genotypes Over Time", height=h)
+    
+    # ---------------------------------------------------------------------
+    def _create_composition_chart(self, h, hist, colors, labels):
+        """
+        Creates an Altair stacked area chart of the genotype composition
+        (fraction of the tumor cells in each mutation state) over time.
+    
+        Parameters:
+            h (int): the height of the plot
+            hist (2D array-like): cells per mutation state for every cycle
+            colors (list of str): colors of the states -3 to +3
+            labels (list of str): names of the states -3 to +3
+    
+        Returns:
+            Altair.Chart: represents the tumor composition over time
+        """
+        
+        hist  = np.asarray(hist)
+        shown = [i for i in range(7) if hist[:, i].max() > 0]
+        step  = max(1, len(hist) // 500)
+        hours = np.arange(1, len(hist) + 1)[::step]
+        
+        df = pd.concat([
+            pd.DataFrame({"Hour": hours, "Genotype": labels[i], "Order": i,
+                          "Cells": hist[::step, i]})
+            for i in shown
+        ])
+        
+        return alt.Chart(df).mark_area().encode(
+            x=alt.X("Hour:Q", title="Time (hours)"),
+            y=alt.Y("Cells:Q", stack="normalize", title="Fraction of tumor cells"),
+            color=alt.Color("Genotype:N",
+                  scale=alt.Scale(domain=[labels[i] for i in shown],
+                                  range=[colors[i] for i in shown])),
+            order=alt.Order("Order:Q")
+        ).properties(title="Tumor Composition", height=h)
     
     # ---------------------------------------------------------------------
     def _create_line_chart(
@@ -1267,7 +1729,7 @@ class TDashboard:
         self.print_title("All Simulations")
         plots_height = self.get_plot_height(3, 0.4)
         df = pd.DataFrame(self.model.stats)
-        base_cols, stc_cols, rtc_cols, wbc_cols, pp_cols, _, _ = self.model.separate_columns(df)
+        base_cols, stc_cols, rtc_cols, wbc_cols, pp_cols, *_ = self.model.separate_columns(df)
         df.index = df.index + 1
 
         # Display Statistics
@@ -1537,11 +1999,16 @@ class TML:
                 run_stats[k] = v
             run_stats["Tumor size"] = np.count_nonzero(model.cancer)
             run_stats["Confluence"] = np.count_nonzero(model.cancer)/model.cancer.size*100
+            
+            positive = np.count_nonzero(model.mutate > 0)
+            negative = np.count_nonzero(model.mutate < 0)
+            ratio = positive / negative if negative > 0 else np.nan
+            run_stats["+/- mutations"] = ratio
             stats.append(run_stats)
 
         if stats:
             df = pd.DataFrame(stats)
-            df.to_csv(output_file, index=False)
+            df.to_excel(output_file, index=False)
             print(f"Dataset saved to {output_file} ({len(df)} runs)")
             return df
             
@@ -1568,7 +2035,7 @@ class TML:
         if isinstance(file, pd.DataFrame):
             df = file
         else:
-            df = pd.read_csv(file)
+            df = pd.read_excel(file)
         x  = df[df.columns[0:11]]
         y  = df[target]
     

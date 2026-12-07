@@ -1,0 +1,4 @@
+In this folder, You can find all of the files I used for model validation: large simulation datasets, additional helper scripts for analyzing them, etc.
+When you run a script, please move the data (xlsx file or png image) to the directory where the python file is, since they must be in the same directory.
+The name of the script is similar to the dataset used; for example, mutation_analysis.py can work with mutation_dataset.xlsx or mutation_dataset_control.xlsx.
+tumor_size_analysis.py is for normal simulation datasets, such as simulations.xlsx, long_simulations.xlsx or IGR39_fitted.xlsx. ml_dataset.xlsx is used by TCAMpy itself (ML functions).

@@ -10,7 +10,7 @@ Create a model and execute it one time. Plot the results, animate and show the s
 
     import TCAMpy as tcam
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
     M.run_model(plot = True, animate = True, stats = True)
 
 Multiple executions
@@ -23,7 +23,7 @@ Run the model multiple (in this case 5) times and plot the average results.
     import TCAMpy as tcam
     import matplotlib.pyplot as plt
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
     stats = M.run_multimodel(5, M.cancer, plot = True, stats = True)
 
     # Check visualization for every execution
@@ -43,7 +43,7 @@ Modify the initial state by defining/changing M.cancer or calling 'mod_cell()'.
     import TCAMpy as tcam
     import numpy as np
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
 
     M.cancer = (M.pmax+1) * np.eye(M.side)
     M.cancer[0][0] = 0
@@ -60,7 +60,7 @@ Create a streamlit dashboard. Run the file containing the code with streamlit to
 
     import TCAMpy as tcam
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
 
     D = tcam.TDashboard(M)
     D.run_dashboard()
@@ -80,7 +80,7 @@ Use ML features to generate dataset, train a model and predict tumor size based 
 
     import TCAMpy as tcam
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
     ml = tcam.TML(M)
 
     # Select parameters to randomize and ranges
@@ -99,11 +99,11 @@ Use ML features to generate dataset, train a model and predict tumor size based 
     df = ml.generate_dataset(
         n=50,
         random_params=randomize,
-        output_file="tumor_dataset.csv"
+        output_file="ml_dataset.xlsx"
     )
 
     # Train a model
-    model, metrics = ml.train_predictor("tumor_dataset.csv", "Tumor size")
+    model, metrics = ml.train_predictor("ml_dataset.xlsx", "Tumor size")
 
     new_params = [480, 75, 15, 1, 24, 1/24, 40, 4, 5, 3, 10]
     print ("Predicted Attribute: ", ml.predict_new(new_params))

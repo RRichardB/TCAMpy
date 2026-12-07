@@ -11,8 +11,9 @@ Comput Biol Med. 2023 Feb;153:106481. doi: 10.1016/j.compbiomed.2022.106481. Epu
 This is a 2D cellular automata model; the area is a square grid, with each cell being able to have discrate values ranging from 0 to a 'pmax'+1 (see below). If a square
 is 0, it is empty, if not 0, a tumor cell exists there with a proliferation potential of the square's value. All probabilites mentioned below, the maximum proliferation potential value,
 model duration and area size is a parameter of the model, which can be set by the user. Here is a quick explanation of how the model works. Please note that the exact parameter values, equations, ranges and methods are
-described in the papers uploaded to the docs folder: https://github.com/RRichardB/TCAMpy/tree/main/docs (and can also be seen in the source code). Here you can also find a pdf about the validation of the model, comparing
-simulations to experimental data.
+described in the thesis uploaded to the docs folder: https://github.com/RRichardB/TCAMpy/tree/main/docs (and can also be seen in the source code). In this thesis I also detail full model development, validation, limitations,
+and future possibilities. Below, I will give a brief overview of the model, and explain the different features and their influence on tumor growth. This is only a brief overview, and I recommend reading the thesis for a more
+in depth explanation.
 
 Tumor cell types
 ----------------
@@ -44,7 +45,9 @@ Mutations
 
 With every proliferation the daughter cell can aquire a new mutation (+1 or -1 to their 'mutation state', up to +3 or -3), and inherit the mother cell's mutations. The mutation state influences proliferation rate, apoptosis chance, immune resistance and current proliferation potential.
 A positive mutation value means mutations that help the cancer cell survive, while a negative one is bad for the tumor. For example, a cancer cell with a mutation state of +2 will proliferate with a higher then normal chance, and is less likely to die. At every proliferation it's daughter cell
-can either stay a +2 or gain another positive mutation to +3 or a negative one to +1. The chance for this is the 'M' parameter of the model. A mutation map, containg what mutations happened where, is shown on a 'Mutation history' heatmap. The immune response can be disabled by setting the 'M' parameter to 0.
+can either stay a +2 or gain another positive mutation to +3 or a negative one to +1. The chance for this is the 'M' parameter of the model.
+when a mutation event occurs upon proliferation, it can either be neutral (leading to no change), harmful, or beneficial, with bigger jumps (such as +3 to mutation state) allowed with lower chance.
+A mutation map, containg what mutations happened where, is shown on a 'Mutation history' heatmap. Mutations can be disabled by setting the 'M' parameter to 0.
 
 Machine Learning
 ----------------

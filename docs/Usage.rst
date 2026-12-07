@@ -6,7 +6,7 @@ After you installed TCAMpy and it's dependencies you can start using the model. 
 
     import TCAMpy as tcam
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
 
 The 'TModel' class takes a number of parameters. These determine the area, the different probabilities as well as the duration
 of the model. See :ref:`api_docs` for further details about them, or the pdf files in the repository (https://github.com/RRichardB/TCAMpy/tree/main/docs). After you've created the class with the parameters of your
@@ -41,7 +41,7 @@ Be careful to not put cells to the edge of the area. Here is a complete example 
     import TCAMpy as tcam
     import numpy as np
 
-    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 3, 5)
+    M = tcam.TModel(480, 75, 20, 1, 24, 1/24, 25, 4, 0, 2, 5)
 
     M.cancer = (M.pmax+1) * np.eye(M.side)
 
@@ -115,11 +115,11 @@ To use ML features provided by the module write the following code:
     df = ml.generate_dataset(
         n=50,
         random_params=randomize,
-        output_file="tumor_dataset.csv"
+        output_file="ml_dataset.csv"
     )
     
     # Train a model
-    model, metrics = ml.train_predictor("tumor_dataset.csv", "Tumor size")
+    model, metrics = ml.train_predictor("ml_dataset.csv", "Tumor size")
     
     new_params = [480, 75, 15, 1, 24, 1/24, 40, 4, 5, 3, 10]
     print ("Predicted Attribute: ", ml.predict_new(new_params))

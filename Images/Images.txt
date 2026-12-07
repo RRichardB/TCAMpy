@@ -1,1 +1,2 @@
-These are example images from the model.
+These are example images from the model, dashboard, or the additional python scripts.
+The TCAMpy_flowcharts.png image shows how a full simulation works from beginning to end.
